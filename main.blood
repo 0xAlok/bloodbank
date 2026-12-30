@@ -4,7 +4,7 @@ namespace bloodbank
 // "DBeaver is 137 MB. This is ~1-6 MB. Both browse your tables."
 
 const VERSION: str = "0.1.0"
-const HELP: str = "bloodbank - browse SQLite databases in your terminal\nUSAGE:\n  bloodbank [DATABASE.db]   (no argument: in-memory demo database)\nKEYS:\n  Tab        switch between table list and SQL query box\n  j/k, arrows  move through tables\n  Enter      run the SQL in the query box\n  e          export the current grid to CSV\n  r          refresh the table list\n  q          quit (in table mode)\n"
+const HELP: str = "bloodbank - browse SQLite databases in your terminal\nUSAGE:\n  bloodbank [DATABASE.db | postgres://user:pass@host:port/db]   (no argument: demo database)\nKEYS:\n  Tab        switch between table list and SQL query box\n  j/k, arrows  move through tables\n  Enter      run the SQL in the query box\n  e          export the current grid to CSV\n  r          refresh the table list\n  q          quit (in table mode)\n"
 
 // ---------- SQL helpers ----------
 
@@ -44,8 +44,13 @@ fn run_exec(s: str) -> Result<i64, str> needs { sql.Db } {
     }
 }
 
-fn table_names() -> Result<Vec<str>, str> needs { sql.Db } {
-    let rows: sql.Rows = run_query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+fn table_names(pg_mode: bool) -> Result<Vec<str>, str> needs { sql.Db } {
+    let q: str = if pg_mode {
+        "SELECT table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_name"
+    } else {
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    }
+    let rows: sql.Rows = run_query(q)?
     let names: Vec<str> = Vec.new<str>()
     for rec in rows.items.view_of() {
         if rec.vals.len() > 0u64 { names.push(val_text(rec.vals[0])) }
@@ -145,10 +150,11 @@ struct State {
     grid_title: str,
     query: str,
     query_mode: bool,
+    pg: bool,
     status: str,
 }
 
-fn empty_state(label: str) -> State {
+fn empty_state(label: str, pg_mode: bool) -> State {
     State {
         db_label: label.clone(),
         tables: Vec.new<str>(),
@@ -158,6 +164,7 @@ fn empty_state(label: str) -> State {
         grid_title: "",
         query: "",
         query_mode: false,
+        pg: pg_mode,
         status: "Tab: SQL box - j/k: tables - e: export CSV - q: quit",
     }
 }
@@ -202,7 +209,7 @@ fn load_table(mut s: State, idx: u64) -> () needs { sql.Db } {
 }
 
 fn refresh_tables(mut s: State) -> () needs { sql.Db } {
-    match table_names() {
+    match table_names(s.pg) {
         .Ok(names) => {
             s.tables = names
             load_table(mut s, s.table_idx)
@@ -448,10 +455,27 @@ fn on_key(mut s: State, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql
     }
 }
 
+struct PgTarget {
+    config: sql.pg.PoolConfig,
+    label: str,
+}
+
+fn parse_pg_target(url: str) -> Result<PgTarget, str> {
+    let cfg: pg.Config = pg.Config.from_url(url) catch {
+        e => return .Err("bad Postgres URL: ${e}"),
+    }
+    let label: str = "${cfg.user}@${cfg.host}:${cfg.port}/${cfg.database}"
+    .Ok(PgTarget { config: sql.pg.PoolConfig.from_pg(cfg), label: label })
+}
+
+fn is_pg_url(arg: str) -> bool {
+    arg.starts_with("postgres://") || arg.starts_with("postgresql://")
+}
+
 // ---------- app entry ----------
 
-fn initial_state(label: str) -> Result<State, str> needs { sql.Db } {
-    let state: State = empty_state(label)
+fn initial_state(label: str, pg_mode: bool) -> Result<State, str> needs { sql.Db } {
+    let state: State = empty_state(label, pg_mode)
     refresh_tables(mut state)
     if state.status.starts_with("error:") {
         return .Err(state.status.clone())
@@ -459,14 +483,14 @@ fn initial_state(label: str) -> Result<State, str> needs { sql.Db } {
     .Ok(state)
 }
 
-fn run_app(label: str, seed: bool) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn run_app(label: str, seed: bool, pg_mode: bool) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     if seed {
         match seed_demo() {
             .Ok(u) => {},
             .Err(e) => { std.sys.Stdio.eprintln("bloodbank: ${e}"); return 1u8 },
         }
     }
-    let state: State = match initial_state(label) {
+    let state: State = match initial_state(label, pg_mode) {
         .Ok(st) => st,
         .Err(e) => { std.sys.Stdio.eprintln("bloodbank: ${e}"); return 1u8 },
     }
@@ -496,11 +520,24 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("bloodbank ${VERSION}")
             return 0u8
         }
-        if args.len() > 0u64 {
+        if args.len() > 0u64 && is_pg_url(args[0]) {
+            let url: str = args[0].clone()
+            let target: PgTarget = match parse_pg_target(url) {
+                .Ok(t) => t,
+                .Err(e) => { std.sys.Stdio.eprintln("bloodbank: ${e}"); return 1u8 },
+            }
+            try {
+                provide { crypto.Unaudited, tls.Unaudited, sql.pg.Open(target.config) } {
+                    run_app(target.label, false, true)
+                }
+            } catch {
+                e => { std.sys.Stdio.eprintln("bloodbank: cannot connect to ${target.label}: ${e}"); 1u8 },
+            }
+        } else if args.len() > 0u64 {
             let path: str = args[0].clone()
             try {
                 provide { sql.sqlite.Open(path, .{}) } {
-                    run_app(path, false)
+                    run_app(path, false, false)
                 }
             } catch {
                 e => { std.sys.Stdio.eprintln("bloodbank: cannot open '${path}': ${e}"); 1u8 },
@@ -508,7 +545,7 @@ pub fn main() -> u8 {
         } else {
             try {
                 provide { sql.sqlite.Memory } {
-                    run_app(":memory: (demo)", true)
+                    run_app(":memory: (demo)", true, false)
                 }
             } catch {
                 e => { std.sys.Stdio.eprintln("bloodbank: ${e}"); 1u8 },
@@ -520,9 +557,9 @@ pub fn main() -> u8 {
 test "draws seeded demo" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         assert seed_demo() == .Ok(())
-        let state: State = match initial_state("demo") {
+        let state: State = match initial_state("demo", false) {
             .Ok(st) => st,
-            .Err(e) => { assert false; empty_state("demo") },
+            .Err(e) => { assert false; empty_state("demo", false) },
         }
         assert state.tables.len() == 2u64
         assert state.grid_title == "orders"
@@ -537,9 +574,9 @@ test "draws seeded demo" {
 test "j moves to next table and loads it" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         assert seed_demo() == .Ok(())
-        let state: State = match initial_state("demo") {
+        let state: State = match initial_state("demo", false) {
             .Ok(st) => st,
-            .Err(e) => { assert false; empty_state("demo") },
+            .Err(e) => { assert false; empty_state("demo", false) },
         }
         let ev: terminal.Event = terminal.Event.Key { code: 106u32, mods: 0u8, kind: 1u8 }
         let _action: tui.Action = on_key(mut state, ev, [])
@@ -552,9 +589,9 @@ test "j moves to next table and loads it" {
 test "query mode runs SQL" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         assert seed_demo() == .Ok(())
-        let state: State = match initial_state("demo") {
+        let state: State = match initial_state("demo", false) {
             .Ok(st) => st,
-            .Err(e) => { assert false; empty_state("demo") },
+            .Err(e) => { assert false; empty_state("demo", false) },
         }
         let tab: terminal.Event = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: 1u8 }
         let _a1: tui.Action = on_key(mut state, tab, [])
@@ -580,9 +617,9 @@ test "query mode runs SQL" {
 test "export writes CSV" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         assert seed_demo() == .Ok(())
-        let state: State = match initial_state("demo") {
+        let state: State = match initial_state("demo", false) {
             .Ok(st) => st,
-            .Err(e) => { assert false; empty_state("demo") },
+            .Err(e) => { assert false; empty_state("demo", false) },
         }
         let ev: terminal.Event = terminal.Event.Key { code: 101u32, mods: 0u8, kind: 1u8 }
         let _action: tui.Action = on_key(mut state, ev, [])
@@ -597,9 +634,9 @@ test "export writes CSV" {
 test "shifted PUA keys recover letters, never insert glyphs" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         assert seed_demo() == .Ok(())
-        let state: State = match initial_state("demo") {
+        let state: State = match initial_state("demo", false) {
             .Ok(st) => st,
-            .Err(e) => { assert false; empty_state("demo") },
+            .Err(e) => { assert false; empty_state("demo", false) },
         }
         let tab: terminal.Event = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: 1u8 }
         let _a: tui.Action = on_key(mut state, tab, [])
@@ -621,9 +658,9 @@ test "shifted PUA keys recover letters, never insert glyphs" {
 test "bracketed paste appends text with newlines as spaces" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         assert seed_demo() == .Ok(())
-        let state: State = match initial_state("demo") {
+        let state: State = match initial_state("demo", false) {
             .Ok(st) => st,
-            .Err(e) => { assert false; empty_state("demo") },
+            .Err(e) => { assert false; empty_state("demo", false) },
         }
         let tab: terminal.Event = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: 1u8 }
         let _a: tui.Action = on_key(mut state, tab, [])
@@ -632,4 +669,35 @@ test "bracketed paste appends text with newlines as spaces" {
         let _b: tui.Action = on_key(mut state, ev, raw.view_of())
         assert state.query == "SELECT id FROM users"
     }
+}
+
+test "parses postgres URLs" {
+    match parse_pg_target("postgres://alice:s3cret@db.example.com:5544/shop?sslmode=disable") {
+        .Ok(t) => {
+            assert t.label == "alice@db.example.com:5544/shop"
+            assert t.config.pg.host == "db.example.com"
+            assert t.config.pg.port == 5544u16
+            assert t.config.pg.user == "alice"
+            assert t.config.pg.password == "s3cret"
+            assert t.config.pg.database == "shop"
+            assert t.config.pg.sslmode == pg.SslMode.Disable
+        },
+        .Err(e) => assert false,
+    }
+    match parse_pg_target("postgresql://bob@localhost/mydb") {
+        .Ok(t) => {
+            assert t.config.pg.port == 5432u16
+            assert t.config.pg.password == ""
+            assert t.config.pg.sslmode == pg.SslMode.Prefer
+        },
+        .Err(e) => assert false,
+    }
+    match parse_pg_target("postgres://") {
+        .Ok(t) => assert false,
+        .Err(e) => assert e.starts_with("bad Postgres URL"),
+    }
+    assert is_pg_url("postgres://x@y/z")
+    assert is_pg_url("postgresql://x@y/z")
+    assert !is_pg_url("/tmp/x.db")
+    assert !is_pg_url("postgres:/missing-slash")
 }

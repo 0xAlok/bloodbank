@@ -2,7 +2,7 @@
 
 A tiny TUI database browser written in [Blood](https://github.com/anomalyco/blood).
 
-**DBeaver's download is 137 MB. Bloodbank is 5.2 MB. Both browse your databases.**
+**DBeaver's download is 137 MB. Bloodbank is 5.9 MB. Both browse your databases.**
 
 No Electron. No JVM. Not even shelling out to `sqlite3` — the SQLite engine is
 `bsqlite`, written in pure Blood, linked into one native binary.
@@ -16,7 +16,7 @@ curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/0xAlok/bloodbank && cd bloodbank   # build inside the repo!
-blood build --release --opt=z --lto=thin -o bloodbank   # 5.2 MB (7.2 MB without size opts)
+blood build --release --opt=z --lto=thin -o bloodbank   # 5.9 MB with Postgres included
 install -Dm755 bloodbank ~/.local/bin/bloodbank
 ```
 
@@ -44,6 +44,7 @@ install -Dm755 bloodbank ~/.local/bin/bloodbank
 ```sh
 bloodbank                       # in-memory demo database (users + orders)
 bloodbank myapp.db              # any SQLite file, read/write
+bloodbank postgres://alice:s3cret@db.example.com:5544/shop?sslmode=disable
 ```
 
 | Keys | Action |
@@ -61,9 +62,14 @@ Grids are capped at 1000 rows (`LIMIT 1000`); the status line says so.
 ## Status / roadmap
 
 - ✅ SQLite files + in-memory demo, pure-Blood `bsqlite`
+- ✅ PostgreSQL via `sql.pg` (DSN argument; `?sslmode=` passed through)
 - ✅ Table browser, SQL query box, CSV export
-- ⏳ PostgreSQL via the `sql.pg` layer (same `sql.Db` interface — the TUI doesn't care)
-- ⏳ Cell editing, column sorting, attached databases
+- ⏳ Cell editing, column sorting in the grid UI
+
+> Postgres note: the PG layer is provided with Blood's pure-Blood
+> `crypto.Unaudited` / `tls.Unaudited` providers, so treat TLS to remote
+> servers as best-effort until the AWS-LC providers are wired in. Plaintext
+> local/LAN connections (`?sslmode=disable`) don't touch the TLS path.
 
 ## Development
 
