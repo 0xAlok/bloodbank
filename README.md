@@ -14,9 +14,30 @@ Needs the Blood toolchain (Linux x86-64, glibc 2.27+, Clang 16+):
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/0xAlok/bloodbank && cd bloodbank   # build inside the repo!
 blood build --release --opt=z --lto=thin -o bloodbank   # 5.2 MB (7.2 MB without size opts)
 install -Dm755 bloodbank ~/.local/bin/bloodbank
 ```
+
+> **Installer trouble?** If `install.sh` dies with
+> `blood-install: failed to unpack archive`, don't re-run it — install the
+> release archive manually (verified on this machine, 2026-12-30):
+>
+> ```sh
+> mkdir -p ~/.blood/toolchains/v0.0.28 ~/.blood/bin /tmp/blood-dl
+> cd /tmp/blood-dl
+> gh release download v0.0.28 -R anomalyco/blood \
+>   -p blood-0.0.28-linux-x86_64.tar.gz -p SHA256SUMS.txt --clobber
+> sha256sum -c SHA256SUMS.txt --ignore-missing   # or check the one line for your archive
+> tar xzf blood-0.0.28-linux-x86_64.tar.gz -C ~/.blood/toolchains/v0.0.28
+> ln -sfn toolchains/v0.0.28 ~/.blood/default
+> ln -sfn ../default/blood ~/.blood/bin/blood
+> blood --version   # blood 0.0.28
+> ```
+>
+> (`sha256sum -c` on the whole file will complain about the other platforms'
+> missing files; check just the linux-x86_64 line.)
 
 ## Use
 
