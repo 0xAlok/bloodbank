@@ -1,0 +1,11 @@
+Package {
+    name: "bloodbank"
+    version: "0.1.0"
+    entry: "bloodbank.main"
+    ffi: Ffi {}
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Grant { via: ["sql.sqlite", "sql"], source: .Blood, caps: [.Clock] }
+    ]
+    deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
+}
