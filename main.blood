@@ -356,8 +356,44 @@ fn on_msg(mut s: State, msg: Msg) -> tui.Action needs { sql.Db, std.sys.Fs } {
     }
 }
 
-fn on_key(mut s: State, ev: terminal.Event) -> tui.Action needs { sql.Db, std.sys.Fs } {
+fn is_text_scalar(code: u32) -> bool {
+    // Mirrors pkg/tui's TextInputState predicate: PUA (0xE000..0xF8FF, used for
+    // functional keys by Kitty-style reporting), C1 controls and surrogates are
+    // not typed text. Some terminals report Shift+letter in the PUA range;
+    // those codepoints render as Nerd Font icons if inserted verbatim.
+    code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+        && !(code >= 0x80u32 && code <= 0x9Fu32)
+        && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+        && !(code >= 0xE000u32 && code <= 0xF8FFu32)
+        && !terminal.is_term_hazard(code)
+}
+
+fn recover_scalar(code: u32, key: u32, mods: u8) -> u32 {
+    if is_text_scalar(code) { return code }
+    // Shifted letter reported as a functional/PUA code: recover from the
+    // unshifted key field plus the shift modifier.
+    if key >= 97u32 && key <= 122u32 {
+        if (mods & terminal.MOD_SHIFT) != 0u8 { return key - 32u32 }
+        return key
+    }
+    if key >= 65u32 && key <= 90u32 { return key }
+    0u32
+}
+
+fn on_key(mut s: State, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql.Db, std.sys.Fs } {
     match ev {
+        terminal.Event.Paste { span } => {
+            if s.query_mode {
+                let lo: u64 = span.off.to_u64()
+                let hi: u64 = span.off.to_u64() + span.len.to_u64()
+                if hi <= raw.len() {
+                    let pasted: str = std.text.from_utf8_slice(raw[lo..hi]) catch { std.Malformed { at } => return .None }
+                    s.query.push(pasted.replace("\r", " ").replace("\n", " "))
+                    return .Redraw
+                }
+            }
+            .None
+        },
         terminal.Event.Key { code, mods, kind, key, us_key } => {
             if kind == 3u8 { return .None }
             if s.query_mode {
@@ -377,8 +413,9 @@ fn on_key(mut s: State, ev: terminal.Event) -> tui.Action needs { sql.Db, std.sy
                     s.query = drop_last_byte(s.query)
                     return .Redraw
                 }
-                if code >= 32u32 && code != 127u32 {
-                    s.query.push(encode_scalar(code))
+                let scalar: u32 = recover_scalar(code, key, mods)
+                if scalar != 0u32 {
+                    s.query.push(encode_scalar(scalar))
                     return .Redraw
                 }
                 return .None
@@ -443,7 +480,7 @@ fn run_app(label: str, seed: bool) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Std
         mut rt, mut state, config, wake, inbox,
         { mut s, mut v => draw(s, mut v) },
         { mut s, move msg => on_msg(mut s, msg) },
-        { mut s, ev, _ => on_key(mut s, ev) },
+        { mut s, ev, raw => on_key(mut s, ev, raw) },
     )
     if status == 0 { 0u8 } else { 1u8 }
 }
@@ -505,7 +542,7 @@ test "j moves to next table and loads it" {
             .Err(e) => { assert false; empty_state("demo") },
         }
         let ev: terminal.Event = terminal.Event.Key { code: 106u32, mods: 0u8, kind: 1u8 }
-        let _action: tui.Action = on_key(mut state, ev)
+        let _action: tui.Action = on_key(mut state, ev, [])
         assert state.table_idx == 1u64
         assert state.grid_title == "users"
         assert state.rows.len() == 4u64
@@ -520,17 +557,17 @@ test "query mode runs SQL" {
             .Err(e) => { assert false; empty_state("demo") },
         }
         let tab: terminal.Event = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: 1u8 }
-        let _a1: tui.Action = on_key(mut state, tab)
+        let _a1: tui.Action = on_key(mut state, tab, [])
         assert state.query_mode
         let text: str = "SELECT count(*) FROM users"
         let bytes: Vec<u8> = std.bytes.of_str(text)
         for b in bytes.view_of() {
             let ev: terminal.Event = terminal.Event.Key { code: b.to_u32(), mods: 0u8, kind: 1u8 }
-            let _a: tui.Action = on_key(mut state, ev)
+            let _a: tui.Action = on_key(mut state, ev, [])
         }
         assert state.query == text
         let enter: terminal.Event = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: 1u8 }
-        let _a2: tui.Action = on_key(mut state, enter)
+        let _a2: tui.Action = on_key(mut state, enter, [])
         assert state.grid_title == "query"
         assert state.rows.len() == 1u64
         assert state.rows[0][0] == "4"
@@ -548,7 +585,7 @@ test "export writes CSV" {
             .Err(e) => { assert false; empty_state("demo") },
         }
         let ev: terminal.Event = terminal.Event.Key { code: 101u32, mods: 0u8, kind: 1u8 }
-        let _action: tui.Action = on_key(mut state, ev)
+        let _action: tui.Action = on_key(mut state, ev, [])
         let csv: str = std.sys.Fs.read_text("orders.csv") ?? ""
         assert csv.starts_with("id,user_id,total")
         assert csv.contains("10,1,19.99")
@@ -556,3 +593,43 @@ test "export writes CSV" {
     }
 }
 
+
+test "shifted PUA keys recover letters, never insert glyphs" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        assert seed_demo() == .Ok(())
+        let state: State = match initial_state("demo") {
+            .Ok(st) => st,
+            .Err(e) => { assert false; empty_state("demo") },
+        }
+        let tab: terminal.Event = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: 1u8 }
+        let _a: tui.Action = on_key(mut state, tab, [])
+        // Shift+S reported as PUA codepoint with unshifted key 's' + MOD_SHIFT
+        let ev: terminal.Event = terminal.Event.Key { code: 0xE073u32, mods: terminal.MOD_SHIFT, kind: 1u8, key: 115u32 }
+        let _b: tui.Action = on_key(mut state, ev, [])
+        assert state.query == "S"
+        // Bare PUA with no key field: ignored, nothing inserted
+        let ev2: terminal.Event = terminal.Event.Key { code: 0xE001u32, mods: 0u8, kind: 1u8 }
+        let _c: tui.Action = on_key(mut state, ev2, [])
+        assert state.query == "S"
+        // Ordinary lowercase still types
+        let ev3: terminal.Event = terminal.Event.Key { code: 101u32, mods: 0u8, kind: 1u8 }
+        let _d: tui.Action = on_key(mut state, ev3, [])
+        assert state.query == "Se"
+    }
+}
+
+test "bracketed paste appends text with newlines as spaces" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        assert seed_demo() == .Ok(())
+        let state: State = match initial_state("demo") {
+            .Ok(st) => st,
+            .Err(e) => { assert false; empty_state("demo") },
+        }
+        let tab: terminal.Event = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: 1u8 }
+        let _a: tui.Action = on_key(mut state, tab, [])
+        let raw: Vec<u8> = std.bytes.of_str("SELECT id\nFROM users")
+        let ev: terminal.Event = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: raw.len().to_u32() } }
+        let _b: tui.Action = on_key(mut state, ev, raw.view_of())
+        assert state.query == "SELECT id FROM users"
+    }
+}
