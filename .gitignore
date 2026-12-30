@@ -1,9 +1,13 @@
 .blood/
-*.exe
+/bloodbank
+/bloodbank-lto
+/bloodbank-rel
+/bloodbank-small
+*.csv
 *.dll
-*.pdb
-*.lib
+*.exe
 *.exp
+*.lib
 *.o
 *.obj
-/bloodbank
+*.pdb
